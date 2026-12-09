@@ -7,6 +7,7 @@ final class StatusBarController: NSObject {
     private var menu: NSMenu?
     private var statusMenuItem: NSMenuItem?
     private var wifiMenuItem: NSMenuItem?
+    private var ipMenuItem: NSMenuItem?
     private var locationMenuItem: NSMenuItem?
     private var mountMenuItem: NSMenuItem?
     private var actionMountItem: NSMenuItem?
@@ -33,9 +34,11 @@ final class StatusBarController: NSObject {
         menu.addItem(.separator())
 
         wifiMenuItem = infoItem("Wi-Fi：—")
+        ipMenuItem = infoItem("IP：—")
         locationMenuItem = infoItem("定位：—")
         mountMenuItem = infoItem("挂载点：未挂载")
         menu.addItem(wifiMenuItem!)
+        menu.addItem(ipMenuItem!)
         menu.addItem(locationMenuItem!)
         menu.addItem(mountMenuItem!)
         menu.addItem(.separator())
@@ -92,6 +95,7 @@ final class StatusBarController: NSObject {
 
         statusMenuItem?.title = "状态：" + status.conditionSummary
         wifiMenuItem?.title = "Wi-Fi：" + (status.ssid ?? "未连接") + (status.wifiMatched ? "（匹配）" : "")
+        ipMenuItem?.title = "IP：" + (status.localIP ?? "—")
         if let distance = status.distance, let geofence = status.geofence {
             locationMenuItem?.title = "定位：距触发点 \(Int(distance.rounded())) m / 半径 \(Int(geofence.radiusMeters.rounded())) m" + (status.inGeofence ? "（范围内）" : "（范围外）")
         } else if !status.locationAuthorized {
@@ -108,7 +112,11 @@ final class StatusBarController: NSObject {
         actionUnmountItem?.isEnabled = status.mounted
         actionOpenItem?.isEnabled = status.mounted
         pauseItem?.state = status.paused ? .on : .off
-        if let error = status.lastError, !error.isEmpty {
+        if status.mountRetryPaused {
+            let detail = status.lastError.map { "：\($0)" } ?? ""
+            errorItem?.title = "自动重试已暂停（等待 Wi-Fi/IP 变化）\(detail)"
+            errorItem?.isHidden = false
+        } else if let error = status.lastError, !error.isEmpty {
             errorItem?.title = "最近错误：\(error)"
             errorItem?.isHidden = false
         } else {

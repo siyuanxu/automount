@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.3] - 2026-12-09
+
+### Added
+
+- Automatic mounting now does a silent TCP 445 reachability check before calling NetFS. On a shared campus Wi-Fi that reaches the office only from one building, the app no longer repeatedly triggers macOS “cannot connect” dialogs when the Mac is elsewhere.
+- After 3 consecutive mount failures under the same Wi-Fi SSID and local IPv4 address, automatic retries pause. Retries resume when the SSID or IP address changes; the menu's **Mount Now** action can still force an attempt.
+- Menu bar and `--status` now show the current Wi-Fi IPv4 address and the consecutive mount-failure/auto-pause state.
+
 ## [1.0.2] - 2026-11-10
 
 ### Fixed

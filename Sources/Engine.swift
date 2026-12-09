@@ -25,6 +25,18 @@ enum EngineError: Error, CustomStringConvertible {
     }
 }
 
+/// 判断“同一次网络环境”的键：SSID + 当前 Wi-Fi 接口 IPv4。
+/// 单位全楼同一个 SSID，只有 IP 变化（换楼/换 AP/重新 DHCP）或 SSID 变化时，
+/// 才认为到了可能不同的网络位置，允许重置连续失败计数并重试。
+private struct NetworkContext: Equatable {
+    var ssid: String?
+    var ip: String?
+
+    var summary: String {
+        "ssid=\(ssid ?? "nil"), ip=\(ip ?? "nil")"
+    }
+}
+
 /// 核心逻辑：读取 Wi-Fi / 定位状态，判断条件并执行挂载、卸载、桌面入口维护。
 final class Engine {
     static let shared = Engine()
@@ -39,6 +51,9 @@ final class Engine {
     private var lastEvaluateAt = Date.distantPast
     private var lastRefreshAttempt = Date.distantPast
     private var didForceRefreshAlias = false
+    private var lastNetworkContext: NetworkContext?
+    private var consecutiveMountFailures = 0
+    private var mountRetrySuspendedContext: NetworkContext?
     private(set) var lastStatus = Status()
     private(set) var paused = false
 
@@ -64,6 +79,7 @@ final class Engine {
 
         let wifi = WiFi.snapshot()
         status.ssid = wifi.ssid
+        status.localIP = WiFi.ipv4Address(interfaceName: wifi.interfaceName)
         status.wifiMatched = wifi.poweredOn && WiFi.matches(wifi.ssid, names: config.wifiNames)
 
         status.locationServicesEnabled = CLLocationManager.locationServicesEnabled()
@@ -94,7 +110,68 @@ final class Engine {
             status.aliasPath = DesktopAlias.linkURL(name: config.resolvedAliasName).path
         }
         status.lastError = lastMountError
+        status.consecutiveMountFailures = consecutiveMountFailures
+        status.mountRetryPaused = mountRetrySuspendedContext != nil
         return status
+    }
+
+    // MARK: - 网络环境变化
+
+    private func currentNetworkContext() -> NetworkContext {
+        let wifi = WiFi.snapshot()
+        return NetworkContext(
+            ssid: wifi.ssid,
+            ip: WiFi.ipv4Address(interfaceName: wifi.interfaceName)
+        )
+    }
+
+    /// SSID 或 Wi-Fi 接口 IPv4 变化时，认为换了一个网络位置：
+    /// 清零失败计数、解除自动重试暂停，并允许马上重新尝试挂载。
+    private func syncNetworkContext(_ context: NetworkContext) {
+        guard let previous = lastNetworkContext else {
+            lastNetworkContext = context
+            return
+        }
+        guard previous != context else { return }
+
+        Log.line("网络环境变化（\(previous.summary) → \(context.summary)），重置连续挂载失败计数")
+        lastNetworkContext = context
+        consecutiveMountFailures = 0
+        lastMountError = nil
+        lastMountAttempt = .distantPast
+        if mountRetrySuspendedContext != nil {
+            mountRetrySuspendedContext = nil
+            Log.line("网络环境变化，恢复自动挂载重试")
+        }
+    }
+
+    private func resetMountFailures() {
+        if consecutiveMountFailures > 0 || mountRetrySuspendedContext != nil {
+            Log.line("挂载成功，重置连续挂载失败计数")
+        }
+        consecutiveMountFailures = 0
+        mountRetrySuspendedContext = nil
+    }
+
+    private func recordMountFailure(_ error: Error, context: NetworkContext) {
+        let nowContext = currentNetworkContext()
+        guard nowContext == context else {
+            Log.line("挂载失败（\(error)），但网络环境已变化，不计入连续失败")
+            consecutiveMountFailures = 0
+            mountRetrySuspendedContext = nil
+            lastMountError = "\(error)"
+            lastMountAttempt = .distantPast
+            return
+        }
+
+        lastMountError = "\(error)"
+        consecutiveMountFailures += 1
+        Log.line("挂载失败（连续第 \(consecutiveMountFailures) 次）：\(error)")
+
+        if consecutiveMountFailures >= 3, mountRetrySuspendedContext == nil {
+            mountRetrySuspendedContext = context
+            Log.line("同一 Wi-Fi/IP 下连续 \(consecutiveMountFailures) 次挂载失败，暂停自动重试；等待 SSID 或 IP 变化")
+        }
     }
 
     // MARK: - 周期检查
@@ -109,6 +186,7 @@ final class Engine {
         lastEvaluateAt = now
 
         reloadConfigIfChanged()
+        syncNetworkContext(currentNetworkContext())
 
         var status = snapshot()
         if learnLocationIfNeeded(status: status) {
@@ -137,7 +215,9 @@ final class Engine {
                 let forceRefresh = !didForceRefreshAlias
                 _ = DesktopAlias.ensure(mountPoint: mountPoint, name: config.resolvedAliasName, forceRefresh: forceRefresh)
                 didForceRefreshAlias = true
-            } else if !mountInProgress && now.timeIntervalSince(lastMountAttempt) >= 60 {
+            } else if !mountInProgress,
+                      mountRetrySuspendedContext == nil,
+                      now.timeIntervalSince(lastMountAttempt) >= 60 {
                 beginMount(reason: reason)
             }
             return
@@ -169,6 +249,12 @@ final class Engine {
 
     func setPaused(_ value: Bool) {
         paused = value
+        if !value {
+            consecutiveMountFailures = 0
+            mountRetrySuspendedContext = nil
+            lastMountAttempt = .distantPast
+            lastMountError = nil
+        }
         Log.line(value ? "已暂停自动挂载（仍会监控状态）" : "已恢复自动挂载")
         evaluate(reason: "暂停状态变更", force: true)
     }
@@ -215,11 +301,15 @@ final class Engine {
         mountInProgress = true
         lastMountAttempt = Date()
         let server = config.server
+        let context = currentNetworkContext()
         Log.line("开始挂载 \(server)（\(reason)）")
         workQueue.async { [weak self] in
             guard let self else { return }
             let result: Result<String, Error>
             do {
+                // 自动尝试先静默探测 445 端口；不在办公室时直接失败，
+                // 避免反复调用 NetFS 触发系统“无法连接”对话框。
+                try VolumeManager.preflight(server: server)
                 let path = try VolumeManager.mount(server: server)
                 result = .success(path)
             } catch {
@@ -229,6 +319,7 @@ final class Engine {
                 self.mountInProgress = false
                 switch result {
                 case .success(let path):
+                    self.resetMountFailures()
                     self.lastMountError = nil
                     Log.line("挂载成功：\(path)")
                     _ = DesktopAlias.ensure(mountPoint: path, name: self.config.resolvedAliasName, forceRefresh: true)
@@ -237,8 +328,7 @@ final class Engine {
                         NSWorkspace.shared.open(URL(fileURLWithPath: path))
                     }
                 case .failure(let error):
-                    self.lastMountError = "\(error)"
-                    Log.line("挂载失败：\(error)")
+                    self.recordMountFailure(error, context: context)
                 }
                 self.evaluate(reason: "挂载结果", force: true)
             }
@@ -292,6 +382,7 @@ final class Engine {
         }
         if let mounted = VolumeManager.findMounted(server: config.server) {
             _ = DesktopAlias.ensure(mountPoint: mounted.path, name: config.resolvedAliasName)
+            resetMountFailures()
             completion?(.success(mounted.path))
             evaluate(reason: "手动挂载（已挂载）", force: true)
             return
@@ -307,6 +398,7 @@ final class Engine {
         mountInProgress = true
         lastMountAttempt = Date()
         let server = config.server
+        let context = currentNetworkContext()
         workQueue.async { [weak self] in
             guard let self else { return }
             let result: Result<String, Error>
@@ -320,11 +412,12 @@ final class Engine {
                 self.mountInProgress = false
                 switch result {
                 case .success(let path):
+                    self.resetMountFailures()
                     self.lastMountError = nil
                     _ = DesktopAlias.ensure(mountPoint: path, name: self.config.resolvedAliasName)
                     completion?(.success(path))
                 case .failure(let error):
-                    self.lastMountError = "\(error)"
+                    self.recordMountFailure(error, context: context)
                     completion?(.failure(error))
                 }
                 self.evaluate(reason: "手动挂载结果", force: true)
@@ -428,9 +521,14 @@ final class Engine {
 
     func reloadConfigIfChanged() {
         guard let mtime = configModificationDate() else { return }
-        if let current = configMtime, mtime <= current { return }
+        // 用“不等于”而不是“更新于”，这样用备份恢复旧配置（mtime 可能更早）也能重新加载。
+        if let current = configMtime, mtime == current { return }
         config = Config.load()
         configMtime = mtime
+        consecutiveMountFailures = 0
+        mountRetrySuspendedContext = nil
+        lastMountError = nil
+        lastMountAttempt = .distantPast
         Log.line("配置文件已更新，重新加载：Wi-Fi \(config.wifiNames.joined(separator: ", "))，半径 \(Int(config.geofence?.radiusMeters ?? 0)) m")
     }
 

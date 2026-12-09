@@ -11,8 +11,9 @@ Think of it as a location-aware “connect to server” rule: at the office (or 
 - **Location-aware** — only mounts when the Mac is within a configurable radius (default 500 m) of a saved point.
 - **Network-aware** — only mounts on whitelisted Wi-Fi networks (wildcards like `Office*` supported).
 - **Automatic unmount** when you leave, with a grace period (default 300 s) so transfers aren't interrupted.
+- **Failure back-off** — after 3 consecutive mount failures under the same Wi-Fi SSID and local IPv4 address, automatic retries pause until the SSID or IP changes. Before each automatic attempt, AutoMount silently checks TCP port 445, so a shared campus Wi-Fi that only reaches the office from one building no longer triggers repeated macOS “cannot connect” dialogs.
 - **Desktop shortcut** to the mounted folder (`~/Desktop/<share name>` by default).
-- **Menu bar status** — current SSID, distance to trigger, mount point, permission state, last error.
+- **Menu bar status** — current SSID, local IPv4, distance to trigger, mount point, permission state, last error.
 - **No password storage** — mounting goes through NetFS (the same API as Finder's “Connect to Server”), reusing credentials already saved in your login Keychain.
 - **LaunchAgent** — starts at login, single-instance guarded.
 - **CLI** for diagnostics and scripting.
@@ -21,8 +22,8 @@ Think of it as a location-aware “connect to server” rule: at the office (or 
 ## How it works
 
 1. A menu bar agent checks the current Wi-Fi SSID (CoreWLAN) and location (CoreLocation) every 20 seconds, plus immediately on network changes, location updates and wake.
-2. If the SSID matches `wifiNames` **and** the distance to the saved `geofence` is within `radiusMeters`, it mounts `server` with `NetFSMountURLSync`.
-3. It creates a symbolic link on the Desktop to the mount point.
+2. If the SSID matches `wifiNames` **and** the distance to the saved `geofence` is within `radiusMeters`, it first checks TCP port 445 in the background. If the server is unreachable, the attempt is recorded as a failure without calling NetFS and without a system dialog. After 3 consecutive failures it pauses automatic retries until the SSID or local IPv4 address changes.
+3. When the server is reachable, it mounts `server` with `NetFSMountURLSync` and creates a symbolic link on the Desktop to the mount point.
 4. When conditions stop matching, it unmounts after `unmountGraceSeconds` (if enabled).
 
 The first run records your **current location** and **current Wi-Fi** automatically, so you only need to fill in the SMB server address.
@@ -86,8 +87,8 @@ The bundled icon follows Apple's 824/1024 icon grid (radius 185). If you rebuild
 
 | Menu item | Meaning |
 |---|---|
-| 状态 / Wi-Fi / 定位 / 挂载点 | Live status, SSID, distance, mount point |
-| 立即挂载 | Mount now (respects conditions) |
+| 状态 / Wi-Fi / IP / 定位 / 挂载点 | Live status, SSID, local IP, distance, mount point |
+| 立即挂载 | Mount now (respects conditions; also forces a retry after automatic retries pause) |
 | 卸载 | Unmount and remove desktop shortcut |
 | 在 Finder 中打开 | Open the mount point |
 | 立即检查 | Re-evaluate now |

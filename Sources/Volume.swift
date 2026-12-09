@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import NetFS
+import Network
 
 struct MountedVolume {
     var path: String
@@ -10,6 +11,7 @@ struct MountedVolume {
 enum VolumeError: Error, CustomStringConvertible {
     case badServerURL(String)
     case mountFailed(Int32, String)
+    case serverUnreachable(String)
     case noMountPoint
     case unmountFailed(Int32, String)
     case busy
@@ -20,6 +22,8 @@ enum VolumeError: Error, CustomStringConvertible {
             return "无效的服务器地址：\(server)"
         case .mountFailed(let code, let message):
             return "挂载失败（错误码 \(code)：\(message)）"
+        case .serverUnreachable(let endpoint):
+            return "SMB 服务器不可达（\(endpoint)），已跳过本次挂载"
         case .noMountPoint:
             return "挂载命令返回成功，但没有找到挂载点"
         case .unmountFailed(let code, let message):
@@ -61,6 +65,64 @@ enum VolumeManager {
             }
         }
         return nil
+    }
+
+    /// 自动挂载前先做一次 TCP 可达性检查。
+    ///
+    /// 单位 Wi-Fi 全楼同一个 SSID，但只有本楼能连到办公室电脑；在其他楼里
+    /// 直接调用 NetFS 会不断触发系统“无法连接”对话框。先在后台静默探测
+    /// 445 端口，失败就当作一次挂载失败，不调用 NetFS、不弹窗。
+    static func preflight(server: String, timeout: TimeInterval = 1.5) throws {
+        guard let components = URLComponents(string: server),
+              let host = components.host,
+              !host.isEmpty else {
+            throw VolumeError.badServerURL(server)
+        }
+        let portValue = components.port ?? 445
+        guard let port = UInt16(exactly: portValue), port > 0 else {
+            throw VolumeError.badServerURL(server)
+        }
+        guard tcpReachable(host: host, port: port, timeout: timeout) else {
+            throw VolumeError.serverUnreachable("\(host):\(port)")
+        }
+    }
+
+    private static func tcpReachable(host: String, port: UInt16, timeout: TimeInterval) -> Bool {
+        let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var settled = false
+        var reachable = false
+        let queue = DispatchQueue(label: "io.github.siyuanxu.automount.preflight")
+        let connection = NWConnection(
+            host: NWEndpoint.Host(host),
+            port: NWEndpoint.Port(rawValue: port)!,
+            using: .tcp
+        )
+
+        func settle(_ value: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !settled else { return }
+            settled = true
+            reachable = value
+            semaphore.signal()
+        }
+
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                settle(true)
+                connection.cancel()
+            case .failed, .cancelled:
+                settle(false)
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        _ = semaphore.wait(timeout: .now() + timeout)
+        connection.cancel()
+        return reachable
     }
 
     /// 通过 NetFS 挂载（等价于 Finder 的“连接服务器”，会复用钥匙串凭据）。

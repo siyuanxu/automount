@@ -9,7 +9,7 @@ enum AppInfo {
     static let agentLabel = "io.github.siyuanxu.automount"
     static let displayName = "AutoMount"
     static let statusTitle = "AutoMount"
-    static let version = "1.0.2"
+    static let version = "1.0.3"
 }
 
 enum AppPaths {
@@ -203,6 +203,9 @@ struct Status {
     var geofence: Geofence?
     var lastError: String?
     var paused = false
+    var localIP: String?
+    var consecutiveMountFailures = 0
+    var mountRetryPaused = false
     var server: String?
     var serverConfigured = false
 
@@ -210,7 +213,15 @@ struct Status {
         if paused { return "已暂停自动挂载" }
         if mounted && conditionsMet { return "已挂载" }
         if !serverConfigured { return "尚未配置 SMB 服务器（编辑 config.json 的 server）" }
-        if conditionsMet { return "条件已满足，等待挂载" }
+        if conditionsMet {
+            if mountRetryPaused {
+                return "连续 \(consecutiveMountFailures) 次挂载失败，已暂停自动重试（等待 Wi-Fi/IP 变化）"
+            }
+            if consecutiveMountFailures > 0 {
+                return "条件已满足，等待重试（已连续失败 \(consecutiveMountFailures) 次）"
+            }
+            return "条件已满足，等待挂载"
+        }
         if !locationServicesEnabled { return "系统定位服务已关闭" }
         if !locationAuthorized { return "未获得定位权限" }
         if ssid == nil { return "未连接 Wi-Fi" }
@@ -227,6 +238,7 @@ struct Status {
             lines.append("服务器：\(server)\(serverConfigured ? "" : "（示例，需修改）")")
         }
         lines.append("Wi-Fi：\(ssid ?? "未连接")\(wifiMatched ? "（匹配）" : "")")
+        if let ip = localIP { lines.append("IP：\(ip)") }
         if let gf = geofence {
             if let d = distance {
                 let inside = inGeofence ? "范围内" : "范围外"
@@ -241,6 +253,9 @@ struct Status {
         }
         if mounted, let m = mountPoint {
             lines.append("挂载点：\(m)")
+        }
+        if mountRetryPaused {
+            lines.append("自动重试：已暂停（等待 Wi-Fi/IP 变化；可手动挂载强制重试）")
         }
         if let e = lastError { lines.append("最近错误：\(e)") }
         return lines
@@ -271,10 +286,13 @@ func statusJSON(_ status: Status) -> [String: Any] {
         "locationServicesEnabled": status.locationServicesEnabled,
         "inGeofence": status.inGeofence,
         "paused": status.paused,
+        "mountRetryPaused": status.mountRetryPaused,
+        "consecutiveMountFailures": status.consecutiveMountFailures,
         "serverConfigured": status.serverConfigured,
         "summary": status.conditionSummary,
     ]
     if let ssid = status.ssid { result["ssid"] = ssid }
+    if let localIP = status.localIP { result["localIP"] = localIP }
     if let server = status.server { result["server"] = server }
     if let mountPoint = status.mountPoint { result["mountPoint"] = mountPoint }
     if let aliasPath = status.aliasPath { result["desktopAlias"] = aliasPath }
